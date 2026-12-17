@@ -48,8 +48,20 @@ const EMPTY_KPIS: DashboardKPIs = {
   totalRequests: 0,
 };
 
+const SIM_ONLINE_STORAGE_KEY = 'sheetsetu_sim_online_v1';
+
+function readInitialSimulatedOnline(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SIM_ONLINE_STORAGE_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
 export function App() {
-  const [isSimulatedOnline, setIsSimulatedOnline] = useState<boolean>(true);
+  const [isSimulatedOnline, setIsSimulatedOnline] = useState<boolean>(readInitialSimulatedOnline);
+  const [queueHydrated, setQueueHydrated] = useState<boolean>(false);
   const [browserOnline, setBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -152,6 +164,7 @@ export function App() {
         return q;
       });
       if (changed) {
+        offlineQueueRef.current = updatedQueue;
         setOfflineQueue(updatedQueue);
       }
     } catch {
@@ -168,11 +181,13 @@ export function App() {
         loadLastSubmittedRequest(),
       ]);
       if (!mounted) return;
+      offlineQueueRef.current = items;
       setOfflineQueue(items);
       setStorageBackend(backend);
       if (storedLast) {
         setLastSubmitted(storedLast);
       }
+      setQueueHydrated(true);
       await refreshDashboard();
     })();
     return () => {
@@ -204,13 +219,13 @@ export function App() {
   const updateLocalQueueState = useCallback(async (updated: QueuedOfflineItem) => {
     const backend = await upsertQueueItem(updated);
     setStorageBackend(backend);
-    setOfflineQueue((prev) => {
-      const exists = prev.some((i) => i.idempotencyKey === updated.idempotencyKey);
-      if (exists) {
-        return prev.map((i) => (i.idempotencyKey === updated.idempotencyKey ? updated : i));
-      }
-      return [updated, ...prev];
-    });
+    const prev = offlineQueueRef.current;
+    const exists = prev.some((i) => i.idempotencyKey === updated.idempotencyKey);
+    const next = exists
+      ? prev.map((i) => (i.idempotencyKey === updated.idempotencyKey ? updated : i))
+      : [updated, ...prev];
+    offlineQueueRef.current = next;
+    setOfflineQueue(next);
   }, []);
 
   const runSyncEngine = useCallback(async () => {
@@ -330,8 +345,9 @@ export function App() {
     }
   }, [addToast, pushLocalTelemetry, refreshDashboard, storageBackend, updateLocalQueueState]);
 
-  // Trigger Auto-Sync whenever network switches back Online
+  // Trigger Auto-Sync whenever network is Online after IndexedDB hydration
   useEffect(() => {
+    if (!queueHydrated) return;
     if (isEffectiveOnline) {
       void runSyncEngine();
     } else if (retryTimerRef.current) {
@@ -339,11 +355,16 @@ export function App() {
       retryTimerRef.current = null;
       setBackoffSeconds(null);
     }
-  }, [isEffectiveOnline, runSyncEngine]);
+  }, [isEffectiveOnline, queueHydrated, runSyncEngine]);
 
   const handleToggleSimulatedOnline = useCallback(() => {
     setIsSimulatedOnline((prev) => {
       const next = !prev;
+      try {
+        window.localStorage.setItem(SIM_ONLINE_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
       pushLocalTelemetry({
         action: next ? 'NETWORK_ONLINE' : 'NETWORK_OFFLINE',
         message: next
@@ -684,6 +705,7 @@ export function App() {
 
   const handleClearQueue = useCallback(async () => {
     await clearAllOfflineQueue();
+    offlineQueueRef.current = [];
     setOfflineQueue([]);
     pushLocalTelemetry({
       action: 'LOCAL_QUEUE_CLEARED',

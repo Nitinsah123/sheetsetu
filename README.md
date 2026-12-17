@@ -139,11 +139,13 @@ On startup (both the local Express mirror and freshly deployed DynamoDB stack), 
 2. **Munsiyari, Uttarakhand (`Medical`, `Critical`, 14 stranded, `-8°C`)** — Score: `215`
 3. **Joshimath, Uttarakhand (`Blankets`, `High`, 35 stranded, `-3°C`)** — Score: `172`
 4. **Tawang, Arunachal Pradesh (`Medical`, `High`, 9 stranded, `-5°C`)** — Score: `168`
-5. **Manali, Himachal Pradesh (`Ration`, `Medium`, 18 stranded, `-2°C`)** — Score: `123`
+5. **Manali, Himachal Pradesh (`Ration`, `Medium`, 18 stranded, `-2°C`)** — Score: `109`
 
 ---
 
 ## 6. Local Run Guide
+
+> **Note:** The live demo runs on the local Express mirror (`http://localhost:4000`), while `backend/template.yaml` and `backend/step-functions/dispatch.asl.json` (`dispatch.asl.json`) define the AWS serverless IaC (since `sam` CLI is not installed locally).
 
 ### Prerequisites
 - Node.js 20+ (tested on Node v24) & npm
