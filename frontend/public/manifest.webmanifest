@@ -1,0 +1,17 @@
+{
+  "name": "SheetSetu Relief Mesh",
+  "short_name": "SheetSetu",
+  "description": "Fault-Tolerant, Offline-First Relief & Supply Coordination Mesh for disaster cut-off regions across India",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060a12",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
