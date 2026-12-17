@@ -1,0 +1,123 @@
+{
+  "Comment": "SheetSetu Fault-Tolerant Relief Dispatch & Escalation State Machine",
+  "StartAt": "ValidateAndScore",
+  "States": {
+    "ValidateAndScore": {
+      "Type": "Task",
+      "Resource": "${WorkflowWorkerFunctionArn}",
+      "Parameters": {
+        "action": "VALIDATE_AND_SCORE",
+        "input.$": "$"
+      },
+      "ResultPath": "$.validation",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "AssignNearestHub"
+    },
+    "AssignNearestHub": {
+      "Type": "Task",
+      "Resource": "${WorkflowWorkerFunctionArn}",
+      "Parameters": {
+        "action": "ASSIGN_NEAREST_HUB",
+        "input.$": "$"
+      },
+      "ResultPath": "$.hubAssignment",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "WaitForAck"
+    },
+    "WaitForAck": {
+      "Type": "Wait",
+      "Seconds": 600,
+      "Comment": "Wait 10 minutes for a regional hub to atomically claim the relief request",
+      "Next": "FetchAckStatus"
+    },
+    "FetchAckStatus": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Parameters": {
+        "TableName": "${RequestsTableName}",
+        "Key": {
+          "idempotencyKey": {
+            "S.$": "$.idempotencyKey"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "ResultPath": "$.ddbRecord",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "CheckAckStatus"
+    },
+    "CheckAckStatus": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.ddbRecord.Item.status.S",
+          "StringEquals": "CLAIMED",
+          "Next": "Complete"
+        }
+      ],
+      "Default": "EscalateViaSNS"
+    },
+    "Complete": {
+      "Type": "Succeed"
+    },
+    "EscalateViaSNS": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${EscalationTopicArn}",
+        "Subject.$": "States.Format('SheetSetu Critical Escalation: {} ({})', $.district, $.urgency)",
+        "Message.$": "States.Format('ALERT: Relief request {} in {}, {} remains UNCLAIMED after 10 minutes. Category: {}. Stranded: {}. Temp: {}C. Priority Score: {}. Nearest Hub: {}.', $.idempotencyKey, $.district, $.state, $.category, $.strandedCount, $.tempC, $.priorityScore, $.assignedHubId)"
+      },
+      "ResultPath": "$.snsResult",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "MarkEscalated"
+    },
+    "MarkEscalated": {
+      "Type": "Task",
+      "Resource": "${WorkflowWorkerFunctionArn}",
+      "Parameters": {
+        "action": "MARK_ESCALATED",
+        "input.$": "$"
+      },
+      "End": true
+    }
+  }
+}

@@ -1,0 +1,307 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SheetSetu - Fault-Tolerant, Offline-First Relief & Supply Coordination Mesh
+  Free-tier friendly SAM template (HTTP API, Lambda Node.js 20, DynamoDB PAY_PER_REQUEST,
+  SQS + DLQ, Step Functions dispatch workflow, and SNS escalation topic).
+
+Parameters:
+  RequestsTableName:
+    Type: String
+    Default: SheetSetuRequests
+    Description: DynamoDB table name storing relief requests keyed by SHA-256 idempotencyKey
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref SheetSetuRequestsTable
+        AUDIT_TABLE_NAME: !Ref SheetSetuAuditTable
+
+Resources:
+  SheetSetuApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Idempotency-Key
+
+  SheetSetuRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref RequestsTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idempotencyKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idempotencyKey
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  SheetSetuAuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: SheetSetuAuditLogs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: eventId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  SheetSetuDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: SheetSetuDLQ
+      MessageRetentionPeriod: 1209600
+
+  SheetSetuSyncQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: SheetSetuSyncQueue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SheetSetuDLQ.Arn
+        maxReceiveCount: 3
+
+  SheetSetuEscalationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: SheetSetuEscalations
+
+  WorkflowWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: workflowWorker.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuAuditTable
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/workflowWorker.ts
+
+  DispatchStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: SheetSetuDispatchWorkflow
+      DefinitionUri: step-functions/dispatch.asl.json
+      DefinitionSubstitutions:
+        WorkflowWorkerFunctionArn: !GetAtt WorkflowWorkerFunction.Arn
+        RequestsTableName: !Ref SheetSetuRequestsTable
+        EscalationTopicArn: !Ref SheetSetuEscalationsTopic
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref WorkflowWorkerFunction
+        - DynamoDBReadPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt SheetSetuEscalationsTopic.TopicName
+
+  IngestRequestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: ingestRequest.handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref SheetSetuSyncQueue
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuAuditTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt SheetSetuSyncQueue.QueueName
+      Events:
+        PostRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SheetSetuApi
+            Path: /requests
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/ingestRequest.ts
+
+  ProcessQueueFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: processQueue.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref DispatchStateMachine
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuAuditTable
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt DispatchStateMachine.Name
+      Events:
+        SyncQueueTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SheetSetuSyncQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/processQueue.ts
+
+  ClaimRequestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: claimRequest.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuAuditTable
+      Events:
+        ClaimRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SheetSetuApi
+            Path: /requests/{id}/claim
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/claimRequest.ts
+
+  GetRequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: getRequests.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheetSetuAuditTable
+      Events:
+        GetRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SheetSetuApi
+            Path: /requests
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getRequests.ts
+
+  GetAuditFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: getAudit.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SheetSetuAuditTable
+      Events:
+        GetAudit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SheetSetuApi
+            Path: /audit
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getAudit.ts
+
+  GetHealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: getHealth.handler
+      Events:
+        GetHealth:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SheetSetuApi
+            Path: /health
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getHealth.ts
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTP API endpoint URL for SheetSetu frontend VITE_API_URL
+    Value: !Sub 'https://${SheetSetuApi}.execute-api.${AWS::Region}.amazonaws.com'
+  RequestsTableName:
+    Description: DynamoDB table storing idempotent relief requests
+    Value: !Ref SheetSetuRequestsTable
+  SyncQueueUrl:
+    Description: SQS main queue buffering incoming relief requests
+    Value: !Ref SheetSetuSyncQueue
+  DeadLetterQueueUrl:
+    Description: SQS Dead Letter Queue for poison messages after 3 retries
+    Value: !Ref SheetSetuDLQ
+  StateMachineArn:
+    Description: Step Functions dispatch and 10m escalation state machine ARN
+    Value: !Ref DispatchStateMachine
+  EscalationTopicArn:
+    Description: SNS Topic ARN for unacknowledged relief alerts
+    Value: !Ref SheetSetuEscalationsTopic
