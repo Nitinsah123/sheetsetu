@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+*/node_modules/
+
+# Build outputs
+dist/
+*/dist/
+build/
+.aws-sam/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+samconfig.toml
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Coverage & temp
+coverage/
+.vite/
+*.tsbuildinfo
